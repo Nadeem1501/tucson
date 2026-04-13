@@ -14,26 +14,6 @@ const runningQuotes = [
     {
         quote: "Pain is temporary. Quitting lasts forever.",
         author: "Lance Armstrong"
-    },
-    {
-        quote: "Run when you can, walk if you have to, crawl if you must; just never give up.",
-        author: "Dean Karnazes"
-    },
-    {
-        quote: "The only bad workout is the one that didn't happen.",
-        author: "Unknown"
-    },
-    {
-        quote: "Whether you think you can or think you can't, you're right.",
-        author: "Henry Ford"
-    },
-    {
-        quote: "If you want to run, run a mile. If you want to experience a different life, run a marathon.",
-        author: "Emil Zatopek"
-    },
-    {
-        quote: "The voice inside your head that says you can't do this is a liar.",
-        author: "Unknown"
     }
 ];
 
