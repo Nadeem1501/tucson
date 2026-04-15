@@ -13,6 +13,7 @@ import { Button } from "@/shared/ui/button";
 import type { AppView } from "@/app/AppShell";
 import type { ProjectInfo } from "@/features/projects/api/projects";
 import { SessionActivityIndicator } from "@/shared/ui/SessionActivityIndicator";
+import { ProjectGlyph } from "@/shared/ui/ProjectGlyph";
 import { SidebarItemMenu } from "./SidebarItemMenu";
 import { SidebarChatRow } from "./SidebarChatRow";
 
@@ -152,15 +153,15 @@ function ProjectSection({
               : PROJECT_ROW_TEXT_CLASS,
           )}
         >
-          <span className="relative flex h-3 w-3 flex-shrink-0 items-center justify-center">
-            <span
-              className="absolute inline-block h-2 w-2 rounded-full transition-opacity duration-150 group-hover:opacity-0"
-              style={{ backgroundColor: project.color }}
+          <span className="relative flex h-4 w-4 flex-shrink-0 items-center justify-center">
+            <ProjectGlyph
+              color={project.color}
+              className="absolute size-4 transition-opacity duration-150 group-hover:opacity-0"
             />
             {isExpanded ? (
-              <IconChevronDown className="absolute h-3 w-3 opacity-0 transition-opacity duration-150 group-hover:opacity-100" />
+              <IconChevronDown className="absolute h-4 w-4 opacity-0 transition-opacity duration-150 group-hover:opacity-100" />
             ) : (
-              <IconChevronRight className="absolute h-3 w-3 opacity-0 transition-opacity duration-150 group-hover:opacity-100" />
+              <IconChevronRight className="absolute h-4 w-4 opacity-0 transition-opacity duration-150 group-hover:opacity-100" />
             )}
           </span>
           <span className="flex-1 min-w-0 truncate text-left">
@@ -330,7 +331,7 @@ export function SidebarProjectsSection({
       >
         <span
           className={cn(
-            "text-xs font-light uppercase tracking-wider text-muted-foreground flex-1 pl-3",
+            "text-xs font-medium tracking-normal text-muted-foreground/60 flex-1 pl-3",
             labelTransition,
             labelVisible
               ? "opacity-100 w-auto"
@@ -368,10 +369,7 @@ export function SidebarProjectsSection({
               onClick={() => onNavigate?.("projects")}
               className="rounded-lg text-muted-foreground hover:text-foreground hover:bg-accent/50"
             >
-              <span
-                className="inline-block size-2.5 rounded-full"
-                style={{ backgroundColor: project.color }}
-              />
+              <ProjectGlyph color={project.color} className="size-[18px]" />
             </Button>
           ))}
         </div>
@@ -411,8 +409,8 @@ export function SidebarProjectsSection({
       >
         <div
           className={cn(
-            "my-2 -mx-1.5 bg-border transition-all duration-300",
-            collapsed ? "w-5 mx-auto h-px" : "h-px",
+            "my-3 transition-all duration-300",
+            collapsed ? "my-2" : "",
           )}
         />
         <div
@@ -423,7 +421,7 @@ export function SidebarProjectsSection({
         >
           <span
             className={cn(
-              "text-xs font-light uppercase tracking-wider text-muted-foreground flex-1 pl-3",
+              "text-xs font-medium tracking-normal text-muted-foreground/60 flex-1 pl-3",
               labelTransition,
               labelVisible
                 ? "opacity-100 w-auto"
@@ -493,6 +491,7 @@ export function SidebarProjectsSection({
                     isActive={isActive}
                     isRunning={session.isRunning ?? false}
                     hasUnread={session.hasUnread ?? false}
+                    reserveActivitySpace={false}
                     onSelect={onSelectSession}
                     onRename={onRenameChat}
                     onArchive={onArchiveChat}
