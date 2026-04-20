@@ -78,9 +78,13 @@ test-e2e-all:
 # ── Run ──────────────────────────────────────────────────────
 
 # Start the desktop app in dev mode
-dev:
+dev: build-core
     #!/usr/bin/env bash
     set -euo pipefail
+
+    if [[ -z "${GOOSE_BIN:-}" ]]; then
+        export GOOSE_BIN="$(cargo metadata --format-version 1 | jq -r '.target_directory')/debug/goose"
+    fi
 
     VITE_PORT={{ vite_port }}
     export VITE_PORT
@@ -127,9 +131,13 @@ dev:
     pnpm tauri dev --features app-test-driver --config src-tauri/tauri.dev.conf.json "${EXTRA_CONFIG_ARGS[@]}"
 
 # Start the desktop app with dev config
-dev-debug:
+dev-debug: build-core
     #!/usr/bin/env bash
     set -euo pipefail
+
+    if [[ -z "${GOOSE_BIN:-}" ]]; then
+        export GOOSE_BIN="$(cargo metadata --format-version 1 | jq -r '.target_directory')/debug/goose"
+    fi
 
     VITE_PORT={{ vite_port }}
     export VITE_PORT
@@ -207,3 +215,6 @@ clean:
     cd src-tauri && cargo clean
     rm -rf dist
     rm -rf node_modules
+
+build-core:
+    cargo build -p goose-cli --bin goose
