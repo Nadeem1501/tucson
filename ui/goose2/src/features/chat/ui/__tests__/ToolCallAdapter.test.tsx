@@ -1,6 +1,6 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ToolCardDisplay } from "@/features/chat/hooks/ArtifactPolicyContext";
 import type { ArtifactPathCandidate } from "@/features/chat/lib/artifactPathPolicy";
 import { ToolCallAdapter } from "../ToolCallAdapter";
@@ -15,13 +15,15 @@ const mockResolveToolCardDisplay =
       result?: string,
     ) => ToolCardDisplay
   >();
+const mockResolveMarkdownHref =
+  vi.fn<(href: string) => ArtifactPathCandidate | null>();
 const mockPathExists = vi.fn<(path: string) => Promise<boolean>>();
 const mockOpenResolvedPath = vi.fn<(path: string) => Promise<void>>();
 
 vi.mock("@/features/chat/hooks/ArtifactPolicyContext", () => ({
   useArtifactPolicyContext: () => ({
     resolveToolCardDisplay: mockResolveToolCardDisplay,
-    resolveMarkdownHref: () => null,
+    resolveMarkdownHref: mockResolveMarkdownHref,
     pathExists: mockPathExists,
     openResolvedPath: mockOpenResolvedPath,
   }),
@@ -55,6 +57,22 @@ function makeCandidate(
   };
 }
 
+beforeEach(() => {
+  mockResolveToolCardDisplay.mockReset();
+  mockResolveToolCardDisplay.mockReturnValue(EMPTY_DISPLAY);
+  mockResolveMarkdownHref.mockReset();
+  mockResolveMarkdownHref.mockImplementation((href) =>
+    makeCandidate({
+      rawPath: href,
+      resolvedPath: href,
+    }),
+  );
+  mockPathExists.mockReset();
+  mockPathExists.mockResolvedValue(true);
+  mockOpenResolvedPath.mockReset();
+  mockOpenResolvedPath.mockResolvedValue(undefined);
+});
+
 function renderAdapter(
   overrides: Partial<Parameters<typeof ToolCallAdapter>[0]> = {},
 ) {
@@ -62,8 +80,10 @@ function renderAdapter(
     <ToolCallAdapter
       name="write_file"
       arguments={{ path: "/project/output.md" }}
+      kind="edit"
       status="completed"
       result="Created /project/output.md"
+      open
       {...overrides}
     />,
   );
@@ -72,6 +92,173 @@ function renderAdapter(
 // ── tests ────────────────────────────────────────────────────────────
 
 describe("ToolCallAdapter — ArtifactActions", () => {
+  it("renders a deterministic input summary and reveals raw input on demand", async () => {
+    const user = userEvent.setup();
+    mockResolveToolCardDisplay.mockReturnValue(EMPTY_DISPLAY);
+
+    renderAdapter({
+      name: "read_file",
+      kind: "read",
+      arguments: { path: "/project/src/main.ts", line: 12 },
+      result: "file contents",
+    });
+
+    expect(screen.getByText("Path")).toBeInTheDocument();
+    expect(screen.getByText("main.ts")).toBeInTheDocument();
+    expect(screen.getByText("Line")).toBeInTheDocument();
+    expect(screen.getByText("12")).toBeInTheDocument();
+    expect(screen.queryByText("/project/src/main.ts")).not.toBeInTheDocument();
+    expect(
+      screen.queryByText('"path": "/project/src/main.ts"'),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText("Parameters")).not.toBeInTheDocument();
+    expect(screen.queryByText("Raw input")).not.toBeInTheDocument();
+
+    const rawInputTrigger = screen.getByText("main.ts").closest("button");
+
+    expect(rawInputTrigger).toBeTruthy();
+
+    if (!rawInputTrigger) {
+      throw new Error("Expected raw input trigger");
+    }
+
+    await user.click(rawInputTrigger);
+
+    const rawInputPanel = rawInputTrigger
+      ?.closest('[data-slot="collapsible"]')
+      ?.querySelector("pre");
+
+    expect(rawInputPanel).toHaveTextContent('"path": "/project/src/main.ts"');
+  });
+
+  it("renders command input summaries with a clamped preview and expanded bash highlighting", async () => {
+    const user = userEvent.setup();
+    mockResolveToolCardDisplay.mockReturnValue(EMPTY_DISPLAY);
+
+    const { container } = renderAdapter({
+      name: "shell",
+      kind: "execute",
+      arguments: {
+        command: "cat /project/package.json",
+        cwd: "/project",
+      },
+      result: "package contents",
+    });
+
+    expect(screen.getByText("Command")).toBeInTheDocument();
+    expect(screen.getByText("cat /project/package.json")).toBeInTheDocument();
+    expect(screen.getByText("Working directory")).toBeInTheDocument();
+    expect(screen.getByText("/project")).toBeInTheDocument();
+    expect(screen.getByText("package contents")).toBeInTheDocument();
+    expect(screen.queryByText("Result")).not.toBeInTheDocument();
+    const commandPreview = container.querySelector(
+      "[data-tool-command-preview]",
+    );
+    expect(commandPreview).toBeTruthy();
+    expect(commandPreview?.className).toContain("[&_pre]:line-clamp-3");
+    expect(container.querySelector('[data-language="bash"]')).toBeTruthy();
+    expect(container.querySelector('[data-language="json"]')).toBeFalsy();
+
+    await user.click(screen.getByText("cat /project/package.json"));
+
+    const commandBlock = container.querySelector('[data-language="bash"]');
+    expect(commandBlock).toBeTruthy();
+    expect(commandBlock).toHaveTextContent("cat /project/package.json");
+    expect(container.querySelector('[data-language="json"]')).toBeFalsy();
+  });
+
+  it("renders single-file responses without a duplicate files section", () => {
+    mockResolveToolCardDisplay.mockReturnValue(EMPTY_DISPLAY);
+
+    const view = renderAdapter({
+      name: "read_file",
+      kind: "read",
+      arguments: { path: "/project/src/renderer.js" },
+      locations: [{ path: "/project/src/renderer.js", line: 42 }],
+      rawOutput: "rendered raw output",
+      result: "flattened result",
+    });
+
+    expect(screen.getByText("Path")).toBeInTheDocument();
+    expect(screen.getByText("renderer.js")).toBeInTheDocument();
+    expect(screen.getByText("Line")).toBeInTheDocument();
+    expect(screen.getByText("42")).toBeInTheDocument();
+    expect(screen.getByText("flattened result")).toBeInTheDocument();
+    expect(screen.queryByText("Result")).not.toBeInTheDocument();
+    expect(screen.queryByText("Raw result")).not.toBeInTheDocument();
+    expect(screen.queryByText("Files")).not.toBeInTheDocument();
+    expect(screen.queryByText("renderer.js:42")).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /open file/i }),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByText(/more outputs/i)).not.toBeInTheDocument();
+    expect(view.container.querySelector('[data-language="json"]')).toBeFalsy();
+  });
+
+  it("renders multi-location fallbacks as inline file pills", async () => {
+    const user = userEvent.setup();
+
+    renderAdapter({
+      name: "read_file",
+      kind: "read",
+      arguments: { path: "/project/src/renderer.js", line: 42 },
+      locations: [
+        { path: "/project/src/renderer.js", line: 42 },
+        { path: "/project/src/index.js", line: 12 },
+      ],
+      result: "flattened result",
+    });
+
+    expect(screen.getByText("Files")).toBeInTheDocument();
+    expect(
+      screen.getByRole("button", { name: /renderer\.js:42/i }),
+    ).toHaveClass("rounded-full");
+    expect(screen.getByRole("button", { name: /index\.js:12/i })).toHaveClass(
+      "rounded-full",
+    );
+    expect(
+      screen.queryByText("/project/src/index.js:12"),
+    ).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: /index\.js:12/i }));
+
+    expect(mockOpenResolvedPath).toHaveBeenCalledWith("/project/src/index.js");
+  });
+
+  it("disables multi-location pills outside allowed roots", () => {
+    mockResolveMarkdownHref.mockImplementation((href) =>
+      href === "/project/src/index.js"
+        ? makeCandidate({
+            rawPath: href,
+            resolvedPath: href,
+            allowed: false,
+            blockedReason: "Path is outside allowed project/artifacts roots.",
+          })
+        : makeCandidate({
+            rawPath: href,
+            resolvedPath: href,
+          }),
+    );
+
+    renderAdapter({
+      name: "read_file",
+      kind: "read",
+      arguments: { path: "/project/src/renderer.js", line: 42 },
+      locations: [
+        { path: "/project/src/renderer.js", line: 42 },
+        { path: "/project/src/index.js", line: 12 },
+      ],
+      result: "flattened result",
+    });
+
+    expect(
+      screen.getByRole("button", { name: /renderer\.js:42/i }),
+    ).toBeEnabled();
+    expect(
+      screen.getByRole("button", { name: /index\.js:12/i }),
+    ).toBeDisabled();
+  });
+
   it('renders "Open file" button when primary candidate exists', () => {
     const primary = makeCandidate();
     mockResolveToolCardDisplay.mockReturnValue({
@@ -82,8 +269,10 @@ describe("ToolCallAdapter — ArtifactActions", () => {
 
     renderAdapter();
 
-    expect(screen.getByRole("button", { name: /open file/i })).toBeEnabled();
-    expect(screen.getByText(primary.rawPath)).toBeInTheDocument();
+    const openFileButton = screen.getByRole("button", { name: /open file/i });
+    expect(openFileButton).toBeEnabled();
+    expect(openFileButton).toHaveTextContent(primary.rawPath ?? "");
+    expect(screen.getByText("output.md")).toBeInTheDocument();
   });
 
   it("does NOT render artifact actions when display role is none", () => {
@@ -116,7 +305,11 @@ describe("ToolCallAdapter — ArtifactActions", () => {
     expect(toggle).toBeInTheDocument();
 
     // Secondary button not visible initially
-    expect(screen.queryByText(secondary.rawPath)).not.toBeInTheDocument();
+    expect(
+      within(toggle.closest("div") ?? document.body).queryByText(
+        secondary.rawPath,
+      ),
+    ).not.toBeInTheDocument();
 
     await user.click(toggle);
 
