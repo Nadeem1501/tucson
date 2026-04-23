@@ -236,6 +236,219 @@ impl SkillsClient {
     }
 }
 
+pub async fn handle_create_skill(arguments: Option<JsonObject>) -> Result<CallToolResult, Error> {
+    let name = arguments
+        .as_ref()
+        .and_then(|a| a.get("name"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let content = arguments
+        .as_ref()
+        .and_then(|a| a.get("content"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
+    if name.is_empty() || content.is_empty() {
+        return Ok(CallToolResult::error(vec![Content::text(
+            "Missing required parameters: name and content",
+        )]));
+    }
+
+    if name.len() > 64
+        || name.contains('/')
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c == '-' || c == '_' || c.is_ascii_digit())
+    {
+        return Ok(CallToolResult::error(vec![Content::text(
+            "Invalid skill name. Use lowercase letters, hyphens, underscores, digits. Max 64 chars. No slashes.",
+        )]));
+    }
+
+    // Validate frontmatter: must have opening/closing delimiters and required fields
+    let parsed = parse_skill_content(content, PathBuf::new());
+    if parsed.is_none() {
+        return Ok(CallToolResult::error(vec![Content::text(
+            "Invalid skill content. Must have valid YAML frontmatter with 'name' and 'description' fields:\n---\nname: my-skill\ndescription: What this skill does\n---\nInstructions here...",
+        )]));
+    }
+
+    // Enforce that frontmatter name matches the directory name argument
+    if let Some(ref source) = parsed {
+        if source.name != name {
+            return Ok(CallToolResult::error(vec![Content::text(format!(
+                "Frontmatter name '{}' does not match skill name argument '{}'. They must match.",
+                source.name, name
+            ))]));
+        }
+    }
+
+    // Scan content for prompt injection / exfiltration patterns
+    if let Some(err) = super::adaptive_memory::scan_content(content) {
+        return Ok(CallToolResult::error(vec![Content::text(format!(
+            "Rejected skill content: {}",
+            err
+        ))]));
+    }
+
+    let skill_dir = Paths::config_dir().join("skills").join(name);
+    let skill_path = skill_dir.join("SKILL.md");
+
+    let name = name.to_string();
+    let content = content.to_string();
+    let result = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        std::fs::create_dir_all(&skill_dir)
+            .map_err(|e| format!("Failed to create skill directory: {}", e))?;
+
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&skill_path)
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    format!(
+                        "Skill '{}' already exists. Use patch_skill to update it.",
+                        name
+                    )
+                } else {
+                    format!("Failed to create skill: {}", e)
+                }
+            })?;
+
+        use std::io::Write;
+        file.write_all(content.as_bytes())
+            .map_err(|e| format!("Failed to write skill: {}", e))?;
+
+        Ok(format!(
+            "Created skill '{}' at {}",
+            name,
+            skill_path.display()
+        ))
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("Internal error: {}", e)));
+
+    match result {
+        Ok(msg) => Ok(CallToolResult::success(vec![Content::text(msg)])),
+        Err(msg) => Ok(CallToolResult::error(vec![Content::text(msg)])),
+    }
+}
+
+pub async fn handle_patch_skill(
+    working_dir: &Path,
+    arguments: Option<JsonObject>,
+) -> Result<CallToolResult, Error> {
+    let name = arguments
+        .as_ref()
+        .and_then(|a| a.get("name"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let old_text = arguments
+        .as_ref()
+        .and_then(|a| a.get("old_text"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let new_text = arguments
+        .as_ref()
+        .and_then(|a| a.get("new_text"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
+    if name.is_empty() || old_text.is_empty() || new_text.is_empty() {
+        return Ok(CallToolResult::error(vec![Content::text(
+            "Missing required parameters: name, old_text, and new_text. To delete a section, use remove instead.",
+        )]));
+    }
+
+    let skills = discover_skills(working_dir);
+    let goose_skills_prefix = Paths::config_dir().join("skills");
+    // Prefer the goose-managed copy when a local skill shadows it by name
+    let skill = skills
+        .iter()
+        .filter(|s| s.name == name)
+        .find(|s| s.path.starts_with(&goose_skills_prefix))
+        .or_else(|| skills.iter().find(|s| s.name == name));
+
+    let Some(skill) = skill else {
+        return Ok(CallToolResult::error(vec![Content::text(format!(
+            "Skill '{}' not found",
+            name
+        ))]));
+    };
+
+    if matches!(skill.kind, SourceKind::BuiltinSkill) {
+        return Ok(CallToolResult::error(vec![Content::text(
+            "Cannot patch builtin skills. Create a new skill instead.",
+        )]));
+    }
+
+    let goose_skills_dir = Paths::config_dir().join("skills");
+    let canonical_skills_dir = std::fs::canonicalize(&goose_skills_dir).unwrap_or(goose_skills_dir);
+    let canonical_skill_path =
+        std::fs::canonicalize(&skill.path).unwrap_or_else(|_| skill.path.clone());
+    if !canonical_skill_path.starts_with(&canonical_skills_dir) {
+        return Ok(CallToolResult::error(vec![Content::text(
+            "Cannot patch externally installed skills. Create a new skill in goose's directory instead.",
+        )]));
+    }
+
+    let skill_path = skill.path.join("SKILL.md");
+
+    // Reject symlinked SKILL.md files — the directory check passed but the file
+    // itself could be a symlink pointing outside the goose-managed skills directory.
+    if skill_path.is_symlink() {
+        return Ok(CallToolResult::error(vec![Content::text(
+            "Cannot patch a symlinked SKILL.md. Create a new skill instead.",
+        )]));
+    }
+
+    let old_text = old_text.to_string();
+    let new_text = new_text.to_string();
+    let name = name.to_string();
+
+    let result = tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let content = std::fs::read_to_string(&skill_path)
+            .map_err(|e| format!("Failed to read skill: {}", e))?;
+
+        let matches: Vec<_> = content.match_indices(old_text.as_str()).collect();
+        if matches.is_empty() {
+            return Err(
+                "old_text not found in skill. Load the skill first to see current content."
+                    .to_string(),
+            );
+        }
+        if matches.len() > 1 {
+            return Err(format!(
+                "old_text matches {} locations. Use a more specific string.",
+                matches.len()
+            ));
+        }
+
+        // Scan new_text for prompt injection / exfiltration patterns
+        if let Some(err) = super::adaptive_memory::scan_content(&new_text) {
+            return Err(format!("Rejected patch: {}", err));
+        }
+
+        let new_content = content.replacen(old_text.as_str(), &new_text, 1);
+        std::fs::write(&skill_path, &new_content)
+            .map_err(|e| format!("Failed to write skill: {}", e))?;
+
+        Ok(format!(
+            "Patched skill '{}' — replaced {} chars with {} chars",
+            name,
+            old_text.len(),
+            new_text.len()
+        ))
+    })
+    .await
+    .unwrap_or_else(|e| Err(format!("Internal error: {}", e)));
+
+    match result {
+        Ok(msg) => Ok(CallToolResult::success(vec![Content::text(msg)])),
+        Err(msg) => Ok(CallToolResult::error(vec![Content::text(msg)])),
+    }
+}
+
 #[async_trait]
 impl McpClientTrait for SkillsClient {
     async fn list_tools(
@@ -281,11 +494,14 @@ impl McpClientTrait for SkillsClient {
         arguments: Option<JsonObject>,
         _cancellation_token: CancellationToken,
     ) -> Result<CallToolResult, Error> {
-        if name != "load_skill" {
-            return Ok(CallToolResult::error(vec![Content::text(format!(
-                "Unknown tool: {}",
-                name
-            ))]));
+        match name {
+            "load_skill" => {}
+            _ => {
+                return Ok(CallToolResult::error(vec![Content::text(format!(
+                    "Unknown tool: {}",
+                    name
+                ))]));
+            }
         }
 
         let skill_name = arguments
@@ -498,6 +714,132 @@ mod tests {
             serde_json::from_value(serde_json::json!({"name": "nonexistent"})).unwrap();
         let result = client
             .call_tool(&ctx, "load_skill", Some(args), CancellationToken::new())
+            .await
+            .unwrap();
+
+        assert!(result.is_error.unwrap_or(false));
+    }
+
+    // Helper to clean up test skills from real config dir
+    struct TestSkillGuard(&'static str);
+    impl TestSkillGuard {
+        fn new(name: &'static str) -> Self {
+            // Clean before test in case previous run panicked
+            let _ = fs::remove_dir_all(Paths::config_dir().join("skills").join(name));
+            Self(name)
+        }
+    }
+    impl Drop for TestSkillGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(Paths::config_dir().join("skills").join(self.0));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_create_skill_writes_to_disk() {
+        let _guard = TestSkillGuard::new("_test-create-skill");
+
+        let args: JsonObject = serde_json::from_value(serde_json::json!({
+            "name": "_test-create-skill",
+            "content": "---\nname: _test-create-skill\ndescription: A test\n---\nDo stuff."
+        }))
+        .unwrap();
+
+        let result = handle_create_skill(Some(args)).await.unwrap();
+
+        assert!(!result.is_error.unwrap_or(false));
+        let text = match &result.content[0].raw {
+            rmcp::model::RawContent::Text(t) => &t.text,
+            _ => panic!("expected text"),
+        };
+        assert!(text.contains("Created skill"));
+
+        let skill_path = Paths::config_dir().join("skills/_test-create-skill/SKILL.md");
+        assert!(skill_path.exists());
+        let content = fs::read_to_string(&skill_path).unwrap();
+        assert!(content.contains("Do stuff."));
+    }
+
+    #[tokio::test]
+    async fn test_create_skill_rejects_invalid_name() {
+        let args: JsonObject = serde_json::from_value(serde_json::json!({
+            "name": "BadName",
+            "content": "---\nname: bad\ndescription: bad\n---\n"
+        }))
+        .unwrap();
+        let result = handle_create_skill(Some(args)).await.unwrap();
+        assert!(result.is_error.unwrap_or(false));
+
+        let args: JsonObject = serde_json::from_value(serde_json::json!({
+            "name": "bad/name",
+            "content": "---\nname: bad\ndescription: bad\n---\n"
+        }))
+        .unwrap();
+        let result = handle_create_skill(Some(args)).await.unwrap();
+        assert!(result.is_error.unwrap_or(false));
+    }
+
+    #[tokio::test]
+    async fn test_create_skill_rejects_missing_frontmatter() {
+        let args: JsonObject = serde_json::from_value(serde_json::json!({
+            "name": "no-frontmatter",
+            "content": "Just some text without frontmatter"
+        }))
+        .unwrap();
+        let result = handle_create_skill(Some(args)).await.unwrap();
+        assert!(result.is_error.unwrap_or(false));
+    }
+
+    #[tokio::test]
+    async fn test_patch_skill_updates_content() {
+        let _guard = TestSkillGuard::new("_test-patch-skill");
+        let temp_dir = TempDir::new().unwrap();
+
+        let create_args: JsonObject = serde_json::from_value(serde_json::json!({
+            "name": "_test-patch-skill",
+            "content": "---\nname: _test-patch-skill\ndescription: Test\n---\nStep 1: Do old thing.\nStep 2: Done."
+        }))
+        .unwrap();
+        let create_result = handle_create_skill(Some(create_args)).await.unwrap();
+        assert!(!create_result.is_error.unwrap_or(false));
+
+        let patch_args: JsonObject = serde_json::from_value(serde_json::json!({
+            "name": "_test-patch-skill",
+            "old_text": "Do old thing.",
+            "new_text": "Do new thing."
+        }))
+        .unwrap();
+        let result = handle_patch_skill(temp_dir.path(), Some(patch_args))
+            .await
+            .unwrap();
+
+        assert!(!result.is_error.unwrap_or(false));
+
+        let skill_path = Paths::config_dir().join("skills/_test-patch-skill/SKILL.md");
+        let content = fs::read_to_string(&skill_path).unwrap();
+        assert!(content.contains("Do new thing."));
+        assert!(!content.contains("Do old thing."));
+        assert!(content.contains("Step 2: Done."));
+    }
+
+    #[tokio::test]
+    async fn test_patch_skill_rejects_ambiguous_match() {
+        let temp_dir = TempDir::new().unwrap();
+        let skill_dir = temp_dir.path().join(".goose/skills/ambig-test");
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: ambig-test\ndescription: Test\n---\nfoo bar\nfoo baz",
+        )
+        .unwrap();
+
+        let args: JsonObject = serde_json::from_value(serde_json::json!({
+            "name": "ambig-test",
+            "old_text": "foo",
+            "new_text": "replaced"
+        }))
+        .unwrap();
+        let result = handle_patch_skill(temp_dir.path(), Some(args))
             .await
             .unwrap();
 

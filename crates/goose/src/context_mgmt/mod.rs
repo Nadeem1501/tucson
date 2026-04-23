@@ -1,3 +1,4 @@
+use crate::agents::extension_manager::ExtensionManager;
 use crate::conversation::message::{ActionRequiredData, MessageMetadata};
 use crate::conversation::message::{Message, MessageContent};
 use crate::conversation::{merge_consecutive_messages, Conversation};
@@ -67,8 +68,29 @@ pub async fn compact_messages(
     session_id: &str,
     conversation: &Conversation,
     manual_compact: bool,
+    extension_manager: Option<&ExtensionManager>,
+    working_dir: Option<&std::path::Path>,
 ) -> Result<(Conversation, ProviderUsage)> {
     info!("Performing message compaction");
+
+    // Pre-compaction memory flush: give the model one chance to save
+    // memories before context is summarized away
+    if let (Some(ext_mgr), Some(wd)) = (extension_manager, working_dir) {
+        if let Err(e) = crate::agents::knowledge_review::flush_memories_before_compaction(
+            provider,
+            ext_mgr,
+            conversation,
+            session_id,
+            wd,
+        )
+        .await
+        {
+            warn!(
+                "Pre-compaction memory flush failed (continuing with compaction): {}",
+                e
+            );
+        }
+    }
 
     let messages = conversation.messages();
 
@@ -126,8 +148,24 @@ pub async fn compact_messages(
 
     let messages_to_compact = messages.as_slice();
 
-    let (summary_message, summarization_usage) =
-        do_compact(provider, session_id, messages_to_compact).await?;
+    let adaptive_memory_active = match extension_manager {
+        Some(ext_mgr) => {
+            ext_mgr
+                .is_extension_enabled(
+                    crate::agents::platform_extensions::adaptive_memory::EXTENSION_NAME,
+                )
+                .await
+        }
+        None => false,
+    };
+
+    let (summary_message, summarization_usage) = do_compact(
+        provider,
+        session_id,
+        messages_to_compact,
+        adaptive_memory_active,
+    )
+    .await?;
 
     // Create the final message list with updated visibility metadata:
     // 1. Original messages become user_visible but not agent_visible
@@ -283,6 +321,7 @@ async fn do_compact(
     provider: &dyn Provider,
     session_id: &str,
     messages: &[Message],
+    prune_tool_results: bool,
 ) -> Result<(Message, ProviderUsage), anyhow::Error> {
     let agent_visible_messages: Vec<Message> = messages
         .iter()
@@ -290,15 +329,62 @@ async fn do_compact(
         .map(|msg| msg.agent_visible_content())
         .collect();
 
-    // Try progressively removing more tool response messages from the middle to reduce context length
+    // Try progressively removing more tool response messages from the middle to reduce context length.
+    // Filtering happens on the original messages (which still have ToolResponse variants)
+    // so that filter_tool_responses can identify and remove them. Pruning (replacing long
+    // tool outputs with short stubs) is applied afterward to shrink what survives filtering.
     let removal_percentages = [0, 10, 20, 50, 100];
 
     for (attempt, &remove_percent) in removal_percentages.iter().enumerate() {
         let filtered_messages = filter_tool_responses(&agent_visible_messages, remove_percent);
 
-        let messages_text = filtered_messages
+        // Proactive tool result pruning (only when adaptive memory is active):
+        // Replace old tool results >200 chars with stubs. This is free (no API cost)
+        // and dramatically reduces what the summarizer has to process.
+        // Protects the most recent 20 messages.
+        let pruned_messages: Vec<Message> = if prune_tool_results {
+            let protect_tail = 20.min(filtered_messages.len());
+            let prune_boundary = filtered_messages.len().saturating_sub(protect_tail);
+            filtered_messages
+                .iter()
+                .enumerate()
+                .map(|(i, msg)| {
+                    if i < prune_boundary {
+                        let mut pruned = (*msg).clone();
+                        pruned.content = pruned
+                            .content
+                            .into_iter()
+                            .map(|c| {
+                                if let MessageContent::ToolResponse(ref tr) = c {
+                                    if let Ok(ref result) = tr.tool_result {
+                                        let text_len: usize = result
+                                            .content
+                                            .iter()
+                                            .filter_map(|rc| rc.as_text().map(|t| t.text.len()))
+                                            .sum();
+                                        if text_len > 200 {
+                                            return MessageContent::text(
+                                                "[Old tool output cleared to save context space]",
+                                            );
+                                        }
+                                    }
+                                }
+                                c
+                            })
+                            .collect();
+                        pruned
+                    } else {
+                        (*msg).clone()
+                    }
+                })
+                .collect()
+        } else {
+            filtered_messages.into_iter().cloned().collect()
+        };
+
+        let messages_text = pruned_messages
             .iter()
-            .map(|&msg| format_message_for_compacting(msg))
+            .map(format_message_for_compacting)
             .collect::<Vec<_>>()
             .join("\n");
 
@@ -679,10 +765,16 @@ mod tests {
         ];
 
         let conversation = Conversation::new_unvalidated(basic_conversation);
-        let (compacted_conversation, _usage) =
-            compact_messages(&provider, "test-session-id", &conversation, false)
-                .await
-                .unwrap();
+        let (compacted_conversation, _usage) = compact_messages(
+            &provider,
+            "test-session-id",
+            &conversation,
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
 
         let agent_conversation = compacted_conversation.agent_visible_messages();
 
@@ -712,7 +804,15 @@ mod tests {
         }
 
         let conversation = Conversation::new_unvalidated(messages);
-        let result = compact_messages(&provider, "test-session-id", &conversation, false).await;
+        let result = compact_messages(
+            &provider,
+            "test-session-id",
+            &conversation,
+            false,
+            None,
+            None,
+        )
+        .await;
 
         assert!(
             result.is_ok(),

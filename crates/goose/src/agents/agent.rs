@@ -154,6 +154,8 @@ pub struct Agent {
     pub(super) retry_manager: RetryManager,
     pub(super) tool_inspection_manager: ToolInspectionManager,
     container: Mutex<Option<Container>>,
+    /// Counts user turns since last background memory review (resets after firing).
+    pub(super) turns_since_memory_review: std::sync::atomic::AtomicU32,
 }
 
 #[derive(Clone, Debug)]
@@ -252,6 +254,7 @@ impl Agent {
                 provider.clone(),
             ),
             container: Mutex::new(None),
+            turns_since_memory_review: std::sync::atomic::AtomicU32::new(0),
         }
     }
 
@@ -1171,8 +1174,9 @@ impl Agent {
                     &session_config.id,
                     &conversation_to_compact,
                     false,
-                )
-                .await
+                    Some(&self.extension_manager),
+                    Some(std::path::Path::new(&session.working_dir)),
+                )                .await
                 {
                     Ok((compacted_conversation, summarization_usage)) => {
                         session_manager.replace_conversation(&session_config.id, &compacted_conversation).await?;
@@ -1645,6 +1649,8 @@ impl Agent {
                                 &session_config.id,
                                 &conversation,
                                 false,
+                                Some(&self.extension_manager),
+                                Some(&working_dir),
                             )
                             .await
                             {
@@ -1833,6 +1839,53 @@ impl Agent {
 
             if !last_assistant_text.is_empty() {
                 tracing::info!(target: "goose::agents::agent", trace_output = last_assistant_text.as_str());
+            }
+
+            // Spawn background knowledge review if triggers are met
+            // Memory review: fires after N user turns (resets after firing)
+            // Skill review: fires after N tool iterations in this reply (complex work)
+            let turns_since = self.turns_since_memory_review.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            let should_review_memory =
+                turns_since >= super::knowledge_review::DEFAULT_MEMORY_REVIEW_INTERVAL;
+
+            let final_tool_count = conversation.messages().iter()
+                .flat_map(|m| m.content.iter())
+                .filter(|c| matches!(c, MessageContent::ToolRequest(_)))
+                .count()
+                .saturating_sub(pre_turn_tool_count);
+            let should_review_skills =
+                final_tool_count as u32 >= super::knowledge_review::DEFAULT_SKILL_REVIEW_ITERATIONS;
+
+            // Only run background reviews if adaptive_memory is actually enabled
+            let adaptive_memory_enabled = self.extension_manager
+                .is_extension_enabled(
+                    crate::agents::platform_extensions::adaptive_memory::EXTENSION_NAME,
+                )
+                .await;
+
+            if adaptive_memory_enabled && (should_review_memory || should_review_skills) {
+                if should_review_memory {
+                    self.turns_since_memory_review.store(0, std::sync::atomic::Ordering::Relaxed);
+                }
+                if let Ok(provider) = self.provider().await {
+                    // Skip reviews for providers that manage their own context (e.g. Claude Code,
+                    // Gemini CLI) — the review turns would pollute their internal conversation state.
+                    if !provider.manages_own_context() {
+                        // Always include memory when skill review fires — complex work
+                        // often surfaces environment facts worth remembering too.
+                        let review_memory = true;
+                        super::knowledge_review::spawn_background_review(
+                            provider,
+                            Arc::clone(&self.extension_manager),
+                            Arc::clone(&self.config.session_manager),
+                            conversation.clone(),
+                            session_config.id.clone(),
+                            working_dir.clone(),
+                            review_memory,
+                            should_review_skills,
+                        );
+                    }
+                }
             }
         }.instrument(reply_stream_span));
         Ok(inner)
