@@ -11,7 +11,7 @@
 export { defineMessages, useIntl } from 'react-intl';
 
 /** The set of locales that have translation catalogs. */
-const SUPPORTED_LOCALES = new Set(['en']);
+const SUPPORTED_LOCALES = new Set(['en', 'zh', 'zh-CN']);
 
 /**
  * Detect the user's preferred locale.
@@ -36,23 +36,30 @@ export function getLocale(): { locale: string; messageLocale: string } {
     candidates.push(navigator.language);
   }
 
-  for (const tag of candidates) {
+  for (const candidate of candidates) {
+    const normalized = candidate.replace(/_/g, '-');
+
+    let canonical: string | undefined;
+    try {
+      [canonical] = Intl.getCanonicalLocales(normalized);
+    } catch {
+      canonical = undefined;
+    }
+
+    const resolved = canonical ?? normalized;
+
     // Exact match first
-    if (SUPPORTED_LOCALES.has(tag)) return { locale: tag, messageLocale: tag };
+    if (SUPPORTED_LOCALES.has(resolved)) {
+      return { locale: resolved, messageLocale: resolved };
+    }
+
     // Try base language (e.g. "pt-BR" → "pt") for the catalog, but keep the
     // full regional tag for formatting so date/number output respects the region.
-    const base = tag.split('-')[0];
+    const base = resolved.split('-')[0];
     if (SUPPORTED_LOCALES.has(base)) {
-      // Validate the full tag is a well-formed BCP 47 locale before using it
-      // for formatting. Invalid tags (e.g. "en-") would cause RangeError in
-      // Intl APIs, so fall back to the base language in that case.
-      let locale = base;
-      try {
-        [locale] = Intl.getCanonicalLocales(tag);
-      } catch {
-        // tag is not valid BCP 47 — use the base language instead
-      }
-      return { locale, messageLocale: base };
+      // If canonicalization fails, return the base locale so downstream Intl APIs
+      // never receive malformed tags like "en-".
+      return { locale: canonical ?? base, messageLocale: base };
     }
   }
 
