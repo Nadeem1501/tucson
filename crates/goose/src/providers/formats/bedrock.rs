@@ -55,13 +55,44 @@ pub fn to_bedrock_message_content(content: &MessageContent) -> Result<bedrock::C
         MessageContent::Image(image) => {
             bedrock::ContentBlock::Image(to_bedrock_image(&image.data, &image.mime_type)?)
         }
-        MessageContent::Thinking(_) => {
-            // Thinking blocks are not supported in Bedrock - skip
-            bedrock::ContentBlock::Text("".to_string())
+        MessageContent::Thinking(thinking) => {
+            // Bedrock reasoning models (e.g. Claude with reasoning, openai.gpt-oss-*)
+            // require the original reasoning text to be replayed unmodified, with
+            // its signature, in subsequent Converse calls. Re-emit the reasoning
+            // block instead of dropping it as empty text.
+            let mut builder = bedrock::ReasoningTextBlock::builder().text(&thinking.thinking);
+            if !thinking.signature.is_empty() {
+                builder = builder.signature(&thinking.signature);
+            }
+            bedrock::ContentBlock::ReasoningContent(bedrock::ReasoningContentBlock::ReasoningText(
+                builder.build()?,
+            ))
         }
-        MessageContent::RedactedThinking(_) => {
-            // Redacted thinking blocks are not supported in Bedrock - skip
-            bedrock::ContentBlock::Text("".to_string())
+        MessageContent::RedactedThinking(redacted) => {
+            // Replay encrypted reasoning bytes verbatim. Bedrock stores them as
+            // base64 when reading them off the wire (see
+            // from_bedrock_reasoning_content_block), so decode before sending.
+            //
+            // RedactedThinking is also produced by other providers (e.g. the
+            // Anthropic API) which treat `data` as an opaque payload rather
+            // than guaranteed base64. To preserve cross-provider conversation
+            // history we fall back to dropping the block (matching the
+            // pre-existing skip behaviour) when the payload isn't decodable as
+            // base64, instead of aborting the request.
+            match base64::prelude::BASE64_STANDARD.decode(&redacted.data) {
+                Ok(bytes) => bedrock::ContentBlock::ReasoningContent(
+                    bedrock::ReasoningContentBlock::RedactedContent(aws_smithy_types::Blob::new(
+                        bytes,
+                    )),
+                ),
+                Err(err) => {
+                    tracing::warn!(
+                        "Dropping non-base64 RedactedThinking content when sending to Bedrock: {}",
+                        err
+                    );
+                    bedrock::ContentBlock::Text("".to_string())
+                }
+            }
         }
         MessageContent::SystemNotification(_) => {
             bail!("SystemNotification should not get passed to the provider")
@@ -303,21 +334,29 @@ pub fn from_bedrock_message(message: &bedrock::Message) -> Result<Message> {
         .iter()
         .filter(|block| !matches!(block, bedrock::ContentBlock::CachePoint(_)))
         .map(from_bedrock_content_block)
+        .filter_map(|result| result.transpose())
         .collect::<Result<Vec<_>>>()?;
     let created = Utc::now().timestamp();
 
     Ok(Message::new(role, created, content))
 }
 
-pub fn from_bedrock_content_block(block: &bedrock::ContentBlock) -> Result<MessageContent> {
+/// Convert a Bedrock `ContentBlock` into a Goose `MessageContent`.
+///
+/// Returns `Ok(None)` only when the block belongs to a variant the SDK does
+/// not recognise (the `non_exhaustive` `Unknown` arm). Known content-bearing
+/// variants that Goose cannot represent return an error so that the caller
+/// fails fast rather than silently truncating responses (e.g. dropping
+/// guardrail or multimodal output).
+pub fn from_bedrock_content_block(block: &bedrock::ContentBlock) -> Result<Option<MessageContent>> {
     Ok(match block {
-        bedrock::ContentBlock::Text(text) => MessageContent::text(text),
-        bedrock::ContentBlock::ToolUse(tool_use) => MessageContent::tool_request(
+        bedrock::ContentBlock::Text(text) => Some(MessageContent::text(text)),
+        bedrock::ContentBlock::ToolUse(tool_use) => Some(MessageContent::tool_request(
             tool_use.tool_use_id.to_string(),
             Ok(CallToolRequestParams::new(tool_use.name.clone())
                 .with_arguments(object(from_bedrock_json(&tool_use.input.clone())?))),
-        ),
-        bedrock::ContentBlock::ToolResult(tool_res) => MessageContent::tool_response(
+        )),
+        bedrock::ContentBlock::ToolResult(tool_res) => Some(MessageContent::tool_response(
             tool_res.tool_use_id.to_string(),
             if tool_res.content.is_empty() {
                 Err(ErrorData {
@@ -333,13 +372,84 @@ pub fn from_bedrock_content_block(block: &bedrock::ContentBlock) -> Result<Messa
                     .collect::<ToolResult<Vec<_>>>()
                     .map(rmcp::model::CallToolResult::success)
             },
-        ),
+        )),
+        bedrock::ContentBlock::ReasoningContent(reasoning) => {
+            from_bedrock_reasoning_content_block(reasoning)
+        }
         bedrock::ContentBlock::CachePoint(_) => {
             // Filtered upstream in from_bedrock_message
             bail!("CachePoint blocks should have been filtered out during message processing")
         }
-        _ => bail!("Unsupported content block type from Bedrock"),
+        bedrock::ContentBlock::Audio(_)
+        | bedrock::ContentBlock::CitationsContent(_)
+        | bedrock::ContentBlock::Document(_)
+        | bedrock::ContentBlock::GuardContent(_)
+        | bedrock::ContentBlock::Image(_)
+        | bedrock::ContentBlock::SearchResult(_)
+        | bedrock::ContentBlock::Video(_) => bail!(
+            "Unsupported Bedrock content block type: {}",
+            bedrock_content_block_kind(block)
+        ),
+        other => {
+            // Reserved for the SDK's `non_exhaustive` `Unknown` arm and
+            // future variants the SDK adds before this match is updated.
+            // Bail rather than silently dropping the block so an out-of-date
+            // SDK match arm cannot truncate assistant output without the
+            // caller noticing.
+            bail!(
+                "Unrecognised Bedrock content block variant: {}",
+                bedrock_content_block_kind(other)
+            );
+        }
     })
+}
+
+/// Convert a Bedrock `ReasoningContentBlock` into a Goose `MessageContent`.
+///
+/// Reasoning text is mapped to `MessageContent::Thinking` and redacted
+/// reasoning content (encrypted by the model provider) is mapped to
+/// `MessageContent::RedactedThinking` so it can be preserved across turns.
+fn from_bedrock_reasoning_content_block(
+    reasoning: &bedrock::ReasoningContentBlock,
+) -> Option<MessageContent> {
+    match reasoning {
+        bedrock::ReasoningContentBlock::ReasoningText(text_block) => {
+            let signature = text_block.signature.clone().unwrap_or_default();
+            Some(MessageContent::thinking(text_block.text.clone(), signature))
+        }
+        bedrock::ReasoningContentBlock::RedactedContent(blob) => {
+            let encoded = base64::prelude::BASE64_STANDARD.encode(blob.as_ref());
+            Some(MessageContent::redacted_thinking(encoded))
+        }
+        other => {
+            tracing::warn!(
+                "Skipping unknown Bedrock ReasoningContent variant: {:?}",
+                other
+            );
+            None
+        }
+    }
+}
+
+/// Returns a short, stable identifier describing the variant of a
+/// `ContentBlock` for logging purposes. The block itself is not included to
+/// avoid leaking model output into logs.
+fn bedrock_content_block_kind(block: &bedrock::ContentBlock) -> &'static str {
+    match block {
+        bedrock::ContentBlock::Audio(_) => "Audio",
+        bedrock::ContentBlock::CachePoint(_) => "CachePoint",
+        bedrock::ContentBlock::CitationsContent(_) => "CitationsContent",
+        bedrock::ContentBlock::Document(_) => "Document",
+        bedrock::ContentBlock::GuardContent(_) => "GuardContent",
+        bedrock::ContentBlock::Image(_) => "Image",
+        bedrock::ContentBlock::ReasoningContent(_) => "ReasoningContent",
+        bedrock::ContentBlock::SearchResult(_) => "SearchResult",
+        bedrock::ContentBlock::Text(_) => "Text",
+        bedrock::ContentBlock::ToolResult(_) => "ToolResult",
+        bedrock::ContentBlock::ToolUse(_) => "ToolUse",
+        bedrock::ContentBlock::Video(_) => "Video",
+        _ => "Unknown",
+    }
 }
 
 pub fn from_bedrock_tool_result_content_block(
@@ -550,6 +660,296 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("CachePoint blocks should have been filtered out"));
+    }
+
+    #[test]
+    fn test_from_bedrock_content_block_reasoning_text() -> Result<()> {
+        // Models such as the OpenAI gpt-oss family on Bedrock may return
+        // ReasoningContent blocks alongside the assistant's text. Goose should
+        // surface these as Thinking content rather than failing the request.
+        let reasoning_text = bedrock::ReasoningTextBlock::builder()
+            .text("step-by-step reasoning")
+            .signature("sig-token")
+            .build()?;
+        let content_block = bedrock::ContentBlock::ReasoningContent(
+            bedrock::ReasoningContentBlock::ReasoningText(reasoning_text),
+        );
+
+        let result = from_bedrock_content_block(&content_block)?;
+        match result {
+            Some(MessageContent::Thinking(thinking)) => {
+                assert_eq!(thinking.thinking, "step-by-step reasoning");
+                assert_eq!(thinking.signature, "sig-token");
+            }
+            other => panic!("Expected Thinking content, got {:?}", other),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_from_bedrock_content_block_reasoning_text_without_signature() -> Result<()> {
+        // The signature is optional in the Bedrock API; an empty signature
+        // should still produce a Thinking block.
+        let reasoning_text = bedrock::ReasoningTextBlock::builder()
+            .text("reasoning without signature")
+            .build()?;
+        let content_block = bedrock::ContentBlock::ReasoningContent(
+            bedrock::ReasoningContentBlock::ReasoningText(reasoning_text),
+        );
+
+        let result = from_bedrock_content_block(&content_block)?;
+        match result {
+            Some(MessageContent::Thinking(thinking)) => {
+                assert_eq!(thinking.thinking, "reasoning without signature");
+                assert_eq!(thinking.signature, "");
+            }
+            other => panic!("Expected Thinking content, got {:?}", other),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_from_bedrock_content_block_unsupported_type_errors() {
+        // Known content-bearing variants Goose cannot yet represent (Image,
+        // Document, GuardContent, Audio, Video) must surface a clear error
+        // instead of silently dropping the block, so multimodal/guardrail
+        // output is never truncated without the caller noticing.
+        let image_block = bedrock::ImageBlock::builder()
+            .format(bedrock::ImageFormat::Png)
+            .source(bedrock::ImageSource::Bytes(aws_smithy_types::Blob::new(
+                Vec::new(),
+            )))
+            .build()
+            .unwrap();
+        let content_block = bedrock::ContentBlock::Image(image_block);
+
+        let err = from_bedrock_content_block(&content_block)
+            .expect_err("unsupported variant should error");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Unsupported Bedrock content block type"),
+            "got: {msg}"
+        );
+        assert!(msg.contains("Image"), "got: {msg}");
+    }
+
+    #[test]
+    fn test_from_bedrock_content_block_citations_content_errors() {
+        // CitationsContent and SearchResult are real Bedrock variants that
+        // Goose does not yet model. They must surface an error rather than
+        // silently fall through the unknown-variant arm and be dropped.
+        let citations = bedrock::CitationsContentBlock::builder().build();
+        let content_block = bedrock::ContentBlock::CitationsContent(citations);
+
+        let err =
+            from_bedrock_content_block(&content_block).expect_err("CitationsContent should error");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("Unsupported Bedrock content block type"),
+            "got: {msg}"
+        );
+        assert!(msg.contains("CitationsContent"), "got: {msg}");
+    }
+
+    #[test]
+    fn test_from_bedrock_content_block_reasoning_redacted_content() -> Result<()> {
+        let raw = b"encrypted-reasoning-bytes";
+        let blob = aws_smithy_types::Blob::new(raw.to_vec());
+        let content_block = bedrock::ContentBlock::ReasoningContent(
+            bedrock::ReasoningContentBlock::RedactedContent(blob),
+        );
+
+        let result = from_bedrock_content_block(&content_block)?;
+        match result {
+            Some(MessageContent::RedactedThinking(redacted)) => {
+                let expected = base64::prelude::BASE64_STANDARD.encode(raw);
+                assert_eq!(redacted.data, expected);
+            }
+            other => panic!("Expected RedactedThinking content, got {:?}", other),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_to_bedrock_message_content_thinking() -> Result<()> {
+        // Thinking content must round-trip back into a Bedrock
+        // ReasoningContent::ReasoningText block so subsequent Converse calls
+        // include the original reasoning text and signature unmodified, as
+        // required by Bedrock reasoning models.
+        let message_content = MessageContent::thinking("because of X", "sig-abc");
+        let block = to_bedrock_message_content(&message_content)?;
+
+        match block {
+            bedrock::ContentBlock::ReasoningContent(
+                bedrock::ReasoningContentBlock::ReasoningText(text_block),
+            ) => {
+                assert_eq!(text_block.text, "because of X");
+                assert_eq!(text_block.signature.as_deref(), Some("sig-abc"));
+            }
+            other => panic!("Expected ReasoningContent::ReasoningText, got {:?}", other),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_to_bedrock_message_content_thinking_without_signature() -> Result<()> {
+        // An empty signature must not be sent to Bedrock as the empty string;
+        // the field should be omitted so the SDK treats it as absent.
+        let message_content = MessageContent::thinking("silent reasoning", "");
+        let block = to_bedrock_message_content(&message_content)?;
+
+        match block {
+            bedrock::ContentBlock::ReasoningContent(
+                bedrock::ReasoningContentBlock::ReasoningText(text_block),
+            ) => {
+                assert_eq!(text_block.text, "silent reasoning");
+                assert!(text_block.signature.is_none());
+            }
+            other => panic!("Expected ReasoningContent::ReasoningText, got {:?}", other),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_to_bedrock_message_content_redacted_thinking() -> Result<()> {
+        // Redacted reasoning bytes are stored as base64 internally; sending
+        // them back to Bedrock must decode the base64 so the SDK transmits the
+        // original encrypted bytes verbatim.
+        let raw = b"encrypted-reasoning-bytes";
+        let encoded = base64::prelude::BASE64_STANDARD.encode(raw);
+        let message_content = MessageContent::redacted_thinking(encoded);
+
+        let block = to_bedrock_message_content(&message_content)?;
+        match block {
+            bedrock::ContentBlock::ReasoningContent(
+                bedrock::ReasoningContentBlock::RedactedContent(blob),
+            ) => {
+                assert_eq!(blob.as_ref(), raw);
+            }
+            other => panic!(
+                "Expected ReasoningContent::RedactedContent, got {:?}",
+                other
+            ),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_to_bedrock_message_content_redacted_thinking_opaque_payload() -> Result<()> {
+        // RedactedThinking.data is treated as an opaque provider payload by
+        // other providers (e.g. Anthropic). Switching such a conversation to
+        // Bedrock must not abort the request when the payload isn't valid
+        // base64; instead the block is dropped (matching the historical skip
+        // behaviour) so the rest of the turn still goes through.
+        let message_content = MessageContent::redacted_thinking("opaque_not_base64!@#".to_string());
+
+        let block = to_bedrock_message_content(&message_content)?;
+        match block {
+            bedrock::ContentBlock::Text(text) => assert_eq!(text, ""),
+            other => panic!(
+                "Expected fallback empty Text block for opaque payload, got {:?}",
+                other
+            ),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_bedrock_thinking_round_trip() -> Result<()> {
+        // End-to-end: a Bedrock ReasoningContent block read in via
+        // from_bedrock_content_block must serialize back to an equivalent
+        // ReasoningContent block via to_bedrock_message_content, preserving
+        // both the reasoning text and its signature.
+        let original =
+            bedrock::ContentBlock::ReasoningContent(bedrock::ReasoningContentBlock::ReasoningText(
+                bedrock::ReasoningTextBlock::builder()
+                    .text("chain of thought")
+                    .signature("sig-xyz")
+                    .build()?,
+            ));
+
+        let message_content =
+            from_bedrock_content_block(&original)?.expect("reasoning content should be preserved");
+        let round_tripped = to_bedrock_message_content(&message_content)?;
+
+        match round_tripped {
+            bedrock::ContentBlock::ReasoningContent(
+                bedrock::ReasoningContentBlock::ReasoningText(text_block),
+            ) => {
+                assert_eq!(text_block.text, "chain of thought");
+                assert_eq!(text_block.signature.as_deref(), Some("sig-xyz"));
+            }
+            other => panic!("Expected ReasoningContent::ReasoningText, got {:?}", other),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_bedrock_redacted_thinking_round_trip() -> Result<()> {
+        let raw = b"encrypted-reasoning-bytes";
+        let original = bedrock::ContentBlock::ReasoningContent(
+            bedrock::ReasoningContentBlock::RedactedContent(aws_smithy_types::Blob::new(
+                raw.to_vec(),
+            )),
+        );
+
+        let message_content =
+            from_bedrock_content_block(&original)?.expect("redacted reasoning should be preserved");
+        let round_tripped = to_bedrock_message_content(&message_content)?;
+
+        match round_tripped {
+            bedrock::ContentBlock::ReasoningContent(
+                bedrock::ReasoningContentBlock::RedactedContent(blob),
+            ) => {
+                assert_eq!(blob.as_ref(), raw);
+            }
+            other => panic!(
+                "Expected ReasoningContent::RedactedContent, got {:?}",
+                other
+            ),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_from_bedrock_message_includes_reasoning_content() -> Result<()> {
+        use rmcp::model::Role;
+
+        // Regression test for issue #8751: a message that mixes text with a
+        // reasoning block should convert successfully and preserve both pieces
+        // of content rather than failing with "Unsupported content block
+        // type".
+        let reasoning_text = bedrock::ReasoningTextBlock::builder()
+            .text("thinking out loud")
+            .signature("sig")
+            .build()?;
+
+        let bedrock_message = bedrock::Message::builder()
+            .role(bedrock::ConversationRole::Assistant)
+            .content(bedrock::ContentBlock::ReasoningContent(
+                bedrock::ReasoningContentBlock::ReasoningText(reasoning_text),
+            ))
+            .content(bedrock::ContentBlock::Text("final answer".to_string()))
+            .build()
+            .unwrap();
+
+        let message = from_bedrock_message(&bedrock_message)?;
+
+        assert_eq!(message.role, Role::Assistant);
+        assert_eq!(message.content.len(), 2);
+        match &message.content[0] {
+            MessageContent::Thinking(thinking) => {
+                assert_eq!(thinking.thinking, "thinking out loud");
+                assert_eq!(thinking.signature, "sig");
+            }
+            other => panic!("Expected Thinking content, got {:?}", other),
+        }
+        match &message.content[1] {
+            MessageContent::Text(text) => assert_eq!(text.text, "final answer"),
+            other => panic!("Expected Text content, got {:?}", other),
+        }
+
+        Ok(())
     }
 
     #[test]
