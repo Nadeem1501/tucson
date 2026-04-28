@@ -789,6 +789,27 @@
       "x-side": "agent",
       "x-method": "_goose/session/unarchive"
     },
+    "SetSessionProjectRequest": {
+      "type": "object",
+      "properties": {
+        "sessionId": {
+          "type": "string"
+        },
+        "projectId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "The source name (kebab-case ID) of the project, or null to clear."
+        }
+      },
+      "required": [
+        "sessionId"
+      ],
+      "description": "Set or clear the project associated with a session.",
+      "x-side": "agent",
+      "x-method": "_goose/session/set_project"
+    },
     "CreateSourceRequest": {
       "type": "object",
       "properties": {
@@ -813,6 +834,18 @@
             "null"
           ],
           "description": "Absolute path to the project root. Required when `global` is false."
+        },
+        "projectId": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "description": "Project source ID. When set with `global: false`, the backend resolves\nthe project's first working directory automatically."
+        },
+        "properties": {
+          "type": "object",
+          "additionalProperties": {},
+          "description": "Arbitrary key/value metadata."
         }
       },
       "required": [
@@ -833,7 +866,8 @@
         "builtinSkill",
         "recipe",
         "subrecipe",
-        "agent"
+        "agent",
+        "project"
       ],
       "description": "The type of source entity."
     },
@@ -879,6 +913,11 @@
             "type": "string"
           },
           "description": "Paths (absolute) of additional files that live alongside the source.\nOnly skills currently populate this; empty for other source types."
+        },
+        "properties": {
+          "type": "object",
+          "additionalProperties": {},
+          "description": "Arbitrary key/value pairs for type-specific metadata (e.g. icon, color,\npreferredProvider for projects). Stored in the frontmatter."
         }
       },
       "required": [
@@ -909,6 +948,11 @@
             "string",
             "null"
           ]
+        },
+        "includeProjectSources": {
+          "type": "boolean",
+          "description": "When true, also scan the working directories of all known projects for\nproject-scoped sources.",
+          "default": false
         }
       },
       "description": "List discovered sources.\n\nToday this endpoint only returns skills. If `type` is omitted, it defaults\nto listing skill sources. Both global and project-scoped skills are included\nwhen `project_dir` is set.",
@@ -1626,6 +1670,15 @@
                   ],
                   "description": "Params for _goose/session/unarchive",
                   "title": "UnarchiveSessionRequest"
+                },
+                {
+                  "allOf": [
+                    {
+                      "$ref": "#/$defs/SetSessionProjectRequest"
+                    }
+                  ],
+                  "description": "Params for _goose/session/set_project",
+                  "title": "SetSessionProjectRequest"
                 },
                 {
                   "allOf": [

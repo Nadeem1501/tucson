@@ -40,8 +40,11 @@ export async function listProviders(): Promise<AcpProvider[]> {
   });
 
   const providers = result.entries
-    .filter((entry) => !DEPRECATED_PROVIDER_IDS.has(entry.providerId))
-    .map((entry) => ({
+    .filter(
+      (entry: { providerId: string }) =>
+        !DEPRECATED_PROVIDER_IDS.has(entry.providerId),
+    )
+    .map((entry: { providerId: string; providerName: string }) => ({
       id: entry.providerId,
       label: entry.providerName,
     }));
@@ -237,3 +240,5 @@ export async function prompt(
   const client = await getClient();
   return client.prompt({ sessionId, prompt: content, _meta: meta });
 }
+
+

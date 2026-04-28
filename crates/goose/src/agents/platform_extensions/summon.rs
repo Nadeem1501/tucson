@@ -128,6 +128,7 @@ fn parse_agent_content(content: &str, path: &Path) -> Option<SourceEntry> {
         directory: path.to_string_lossy().into_owned(),
         global: false,
         supporting_files: Vec::new(),
+        properties: std::collections::HashMap::new(),
     })
 }
 
@@ -174,6 +175,7 @@ fn scan_recipes_from_dir(
                     directory: path.to_string_lossy().into_owned(),
                     global: false,
                     supporting_files: Vec::new(),
+        properties: std::collections::HashMap::new(),
                 });
             }
             Err(e) => {
@@ -601,6 +603,7 @@ impl SummonClient {
                 directory: sr.path.clone(),
                 global: false,
                 supporting_files: Vec::new(),
+        properties: std::collections::HashMap::new(),
             });
         }
     }

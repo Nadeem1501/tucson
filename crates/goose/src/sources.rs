@@ -1,5 +1,7 @@
 //! Filesystem-backed CRUD for [`SourceEntry`] values exchanged over ACP custom
+//! methods. Projects are stored under `Paths::data_dir()/projects/`.
 
+use crate::config::paths::Paths;
 use crate::skills::{
     build_skill_md, discover_skills, infer_skill_name, is_global_skill_dir,
     parse_skill_frontmatter, resolve_discoverable_skill_dir, resolve_skill_dir, skill_base_dir,
@@ -9,6 +11,7 @@ use fs_err as fs;
 use goose_sdk::custom_requests::{SourceEntry, SourceType};
 use sacp::Error;
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 pub fn parse_frontmatter<T: for<'de> Deserialize<'de>>(
@@ -26,6 +29,15 @@ pub fn parse_frontmatter<T: for<'de> Deserialize<'de>>(
     Ok(Some((metadata, body)))
 }
 
+fn require_mutable_type(source_type: SourceType) -> Result<(), Error> {
+    match source_type {
+        SourceType::Skill | SourceType::Project => Ok(()),
+        other => Err(Error::invalid_params().data(format!(
+            "Source type '{other}' is not supported for mutation."
+        ))),
+    }
+}
+
 fn require_skill_type(source_type: SourceType) -> Result<(), Error> {
     if source_type != SourceType::Skill {
         return Err(Error::invalid_params().data(format!(
@@ -34,6 +46,101 @@ fn require_skill_type(source_type: SourceType) -> Result<(), Error> {
         )));
     }
     Ok(())
+}
+
+// --- Project helpers ---
+
+#[derive(Deserialize)]
+struct ProjectFront {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    description: String,
+    #[serde(flatten)]
+    properties: HashMap<String, serde_json::Value>,
+}
+
+fn projects_dir() -> PathBuf {
+    Paths::data_dir().join("projects")
+}
+
+fn build_project_md(
+    name: &str,
+    description: &str,
+    content: &str,
+    properties: &HashMap<String, serde_json::Value>,
+) -> String {
+    let mut front = serde_yaml::Mapping::new();
+    front.insert("name".into(), name.into());
+    if !description.is_empty() {
+        front.insert("description".into(), description.into());
+    }
+    for (k, v) in properties {
+        if let Ok(yaml_val) = serde_yaml::to_value(v) {
+            front.insert(serde_yaml::Value::String(k.clone()), yaml_val);
+        }
+    }
+    let yaml = serde_yaml::to_string(&front).unwrap_or_default();
+    format!("---\n{yaml}---\n\n{content}")
+}
+
+/// Read a single project source by name.
+pub fn read_project(name: &str) -> Result<SourceEntry, Error> {
+    let dir = projects_dir();
+    let file = dir.join(format!("{name}.md"));
+    if !file.exists() {
+        return Err(Error::invalid_params().data(format!("Project \"{name}\" not found")));
+    }
+    let raw = fs::read_to_string(&file)
+        .map_err(|e| Error::internal_error().data(format!("Failed to read project: {e}")))?;
+    let (front, body): (ProjectFront, String) = parse_frontmatter(&raw)
+        .map_err(|e| Error::internal_error().data(format!("Failed to parse project: {e}")))?
+        .unwrap_or((
+            ProjectFront { name: name.to_string(), description: String::new(), properties: HashMap::new() },
+            raw,
+        ));
+    Ok(SourceEntry {
+        source_type: SourceType::Project,
+        name: name.to_string(),
+        description: front.description,
+        content: body,
+        directory: dir.to_string_lossy().to_string(),
+        global: true,
+        supporting_files: Vec::new(),
+        properties: front.properties,
+    })
+}
+
+fn read_project_dir() -> Vec<SourceEntry> {
+    let dir = projects_dir();
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut results = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("md") {
+            continue;
+        }
+        let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
+        if let Ok(source) = read_project(&name) {
+            results.push(source);
+        }
+    }
+    results
+}
+
+/// Get the working directories configured for a project.
+pub fn project_working_dirs(project_id: &str) -> Vec<String> {
+    let Ok(entry) = read_project(project_id) else {
+        return Vec::new();
+    };
+    entry
+        .properties
+        .get("workingDirs")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .unwrap_or_default()
 }
 
 fn source_entry(
@@ -52,6 +159,7 @@ fn source_entry(
         directory: dir.to_string_lossy().to_string(),
         global,
         supporting_files: Vec::new(),
+        properties: HashMap::new(),
     }
 }
 
@@ -62,8 +170,37 @@ pub fn create_source(
     content: &str,
     global: bool,
     project_dir: Option<&str>,
+    properties: HashMap<String, serde_json::Value>,
 ) -> Result<SourceEntry, Error> {
-    require_skill_type(source_type)?;
+    require_mutable_type(source_type)?;
+
+    if source_type == SourceType::Project {
+        validate_skill_name(name)?;
+        let dir = projects_dir();
+        let file = dir.join(format!("{name}.md"));
+        if file.exists() {
+            return Err(
+                Error::invalid_params().data(format!("A project named \"{name}\" already exists"))
+            );
+        }
+        fs::create_dir_all(&dir).map_err(|e| {
+            Error::internal_error().data(format!("Failed to create projects directory: {e}"))
+        })?;
+        let md = build_project_md(name, description, content, &properties);
+        fs::write(&file, md)
+            .map_err(|e| Error::internal_error().data(format!("Failed to write project: {e}")))?;
+        return Ok(SourceEntry {
+            source_type,
+            name: name.to_string(),
+            description: description.to_string(),
+            content: content.to_string(),
+            directory: dir.to_string_lossy().to_string(),
+            global: true,
+            supporting_files: Vec::new(),
+            properties,
+        });
+    }
+
     validate_skill_name(name)?;
     let dir = skill_base_dir(global, project_dir)?.join(name);
 
@@ -154,20 +291,57 @@ pub fn delete_source(source_type: SourceType, path: &str) -> Result<(), Error> {
 pub fn list_sources(
     source_type: Option<SourceType>,
     project_dir: Option<&str>,
+    include_project_sources: bool,
 ) -> Result<Vec<SourceEntry>, Error> {
-    if let Some(t) = source_type {
-        require_skill_type(t)?;
+    let types_to_list: Vec<SourceType> = match source_type {
+        Some(SourceType::Skill) | Some(SourceType::Project) => vec![source_type.unwrap()],
+        Some(other) => {
+            return Err(Error::invalid_params().data(format!(
+                "Source type '{other}' is not supported for listing."
+            )));
+        }
+        None => vec![SourceType::Skill, SourceType::Project],
+    };
+
+    let mut sources: Vec<SourceEntry> = Vec::new();
+
+    if types_to_list.contains(&SourceType::Skill) {
+        let working_dir = project_dir
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from);
+
+        sources.extend(
+            discover_skills(working_dir.as_deref())
+                .into_iter()
+                .filter(|s| s.source_type == SourceType::Skill),
+        );
+
+        if include_project_sources {
+            let mut seen_dirs: std::collections::HashSet<String> = sources
+                .iter()
+                .map(|s| s.directory.clone())
+                .collect();
+            for project in read_project_dir() {
+                for wd in project_working_dirs(&project.name) {
+                    let wd_path = PathBuf::from(&wd);
+                    let project_skills = discover_skills(Some(wd_path.as_path()));
+                    for mut skill in project_skills {
+                        if skill.source_type == SourceType::Skill && !seen_dirs.contains(&skill.directory) {
+                            skill.properties.insert("projectName".into(), serde_json::Value::String(project.name.clone()));
+                            skill.properties.insert("projectDir".into(), serde_json::Value::String(wd.clone()));
+                            seen_dirs.insert(skill.directory.clone());
+                            sources.push(skill);
+                        }
+                    }
+                }
+            }
+        }
     }
 
-    let working_dir = project_dir
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .map(PathBuf::from);
-
-    let mut sources: Vec<SourceEntry> = discover_skills(working_dir.as_deref())
-        .into_iter()
-        .filter(|s| s.source_type == SourceType::Skill)
-        .collect();
+    if types_to_list.contains(&SourceType::Project) {
+        sources.extend(read_project_dir());
+    }
 
     sources.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(sources)
@@ -317,6 +491,7 @@ mod tests {
             "step one\nstep two",
             false,
             Some(project),
+            HashMap::new(),
         )
         .unwrap();
         assert_eq!(created.name, "my-skill");
@@ -324,7 +499,7 @@ mod tests {
         let dir = PathBuf::from(&created.directory);
         assert!(dir.join("SKILL.md").exists());
 
-        let listed = list_sources(Some(SourceType::Skill), Some(project)).unwrap();
+        let listed = list_sources(Some(SourceType::Skill), Some(project), false).unwrap();
         assert!(listed.iter().any(|s| s.name == "my-skill" && !s.global));
 
         let updated = update_source(
@@ -347,15 +522,15 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let project = tmp.path().to_str().unwrap();
 
-        create_source(SourceType::Skill, "dup", "d", "c", false, Some(project)).unwrap();
+        create_source(SourceType::Skill, "dup", "d", "c", false, Some(project), HashMap::new()).unwrap();
         let err =
-            create_source(SourceType::Skill, "dup", "d", "c", false, Some(project)).unwrap_err();
+            create_source(SourceType::Skill, "dup", "d", "c", false, Some(project), HashMap::new()).unwrap_err();
         assert!(format!("{:?}", err).contains("already exists"));
     }
 
     #[test]
     fn project_scope_requires_project_dir() {
-        let err = create_source(SourceType::Skill, "x", "d", "c", false, None).unwrap_err();
+        let err = create_source(SourceType::Skill, "x", "d", "c", false, None, HashMap::new()).unwrap_err();
         assert!(format!("{:?}", err).contains("projectDir"));
     }
 
@@ -374,6 +549,7 @@ mod tests {
             "body goes here",
             false,
             Some(project_a.to_str().unwrap()),
+            HashMap::new(),
         )
         .unwrap();
 
@@ -402,7 +578,7 @@ mod tests {
         .unwrap();
 
         let listed =
-            list_sources(Some(SourceType::Skill), Some(project.to_str().unwrap())).unwrap();
+            list_sources(Some(SourceType::Skill), Some(project.to_str().unwrap()), false).unwrap();
         let exported_skill = listed
             .iter()
             .find(|skill| skill.name == "portable")
@@ -449,7 +625,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let project = tmp.path().to_str().unwrap();
 
-        create_source(SourceType::Skill, "busy", "d", "c", false, Some(project)).unwrap();
+        create_source(SourceType::Skill, "busy", "d", "c", false, Some(project), HashMap::new()).unwrap();
 
         let payload = serde_json::json!({
             "version": 1,
@@ -506,6 +682,7 @@ mod tests {
             "c",
             false,
             Some(project),
+            HashMap::new(),
         )
         .unwrap_err();
         assert!(format!("{:?}", err).contains("not supported"));
@@ -516,7 +693,7 @@ mod tests {
         let err = delete_source(SourceType::Subrecipe, "x").unwrap_err();
         assert!(format!("{:?}", err).contains("not supported"));
 
-        let err = list_sources(Some(SourceType::BuiltinSkill), Some(project)).unwrap_err();
+        let err = list_sources(Some(SourceType::BuiltinSkill), Some(project), false).unwrap_err();
         assert!(format!("{:?}", err).contains("not supported"));
 
         let err = export_source(SourceType::Recipe, "x").unwrap_err();
@@ -535,6 +712,7 @@ mod tests {
             "body",
             false,
             Some(project),
+            HashMap::new(),
         )
         .unwrap();
 
@@ -563,7 +741,7 @@ mod tests {
         .unwrap();
 
         let listed =
-            list_sources(Some(SourceType::Skill), Some(tmp.path().to_str().unwrap())).unwrap();
+            list_sources(Some(SourceType::Skill), Some(tmp.path().to_str().unwrap()), false).unwrap();
         let skill = listed
             .iter()
             .find(|source| source.name == "test-skill" && !source.global)
@@ -599,7 +777,7 @@ mod tests {
         .unwrap();
 
         let listed =
-            list_sources(Some(SourceType::Skill), Some(tmp.path().to_str().unwrap())).unwrap();
+            list_sources(Some(SourceType::Skill), Some(tmp.path().to_str().unwrap()), false).unwrap();
         let matching: Vec<_> = listed
             .iter()
             .filter(|source| source.name == "shared-skill" && !source.global)

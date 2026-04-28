@@ -58,6 +58,7 @@ import type {
   RemoveExtensionRequest,
   RemoveSecretRequest,
   RenameSessionRequest,
+  SetSessionProjectRequest,
   ToggleConfigExtensionRequest,
   UnarchiveSessionRequest,
   UpdateSessionProjectRequest,
@@ -233,6 +234,12 @@ export class GooseExtClient {
 
   async GooseSessionUnarchive(params: UnarchiveSessionRequest): Promise<void> {
     await this.conn.extMethod("_goose/session/unarchive", params);
+  }
+
+  async GooseSessionSetProject(
+    params: SetSessionProjectRequest,
+  ): Promise<void> {
+    await this.conn.extMethod("_goose/session/set_project", params);
   }
 
   async GooseSourcesCreate(
