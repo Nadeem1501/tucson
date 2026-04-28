@@ -30,6 +30,7 @@ import {
   ReasoningTrigger,
   ReasoningContent,
 } from "@/shared/ui/ai-elements/reasoning";
+import type { McpAppMessageHandler } from "./mcpAppTypes";
 import { ToolChainCards, type ToolChainItem } from "./ToolChainCards";
 import { ClickableImage } from "./ClickableImage";
 import { McpAppView } from "./McpAppView";
@@ -40,6 +41,8 @@ import type {
   MessageContent,
   TextContent,
   ImageContent,
+  McpAppContent,
+  ToolRequestContent,
   ToolResponseContent,
   ThinkingContent,
   ReasoningContent as ReasoningContentType,
@@ -90,6 +93,8 @@ interface MessageBubbleProps {
   onCopy?: () => void;
   onRetryMessage?: (messageId: string) => void;
   onEditMessage?: (messageId: string) => void;
+  onSendMcpAppMessage?: McpAppMessageHandler;
+  onMcpAppAutoScroll?: (element: HTMLElement | null) => void;
 }
 
 interface ContentSection {
@@ -194,6 +199,9 @@ function renderContentBlock(
   options: {
     defaultImageAlt: string;
     redactedThinking: string;
+    contentBlocks: MessageContent[];
+    onSendMcpAppMessage?: McpAppMessageHandler;
+    onMcpAppAutoScroll?: (element: HTMLElement | null) => void;
   },
   isStreamingMsg?: boolean,
   isUserMessage?: boolean,
@@ -232,9 +240,43 @@ function renderContentBlock(
     case "toolResponse":
       // Handled by groupContentSections toolChain rendering
       return null;
-    case "mcpApp":
-      return <McpAppView key={`mcp-app-${index}`} payload={content.payload} />;
-    case "thinking":
+    case "mcpApp": {
+      const mcpApp = content as McpAppContent;
+      const matchingToolInput = options.contentBlocks.find(
+        (block): block is ToolRequestContent =>
+          block.type === "toolRequest" &&
+          block.id === mcpApp.payload.toolCallId,
+      );
+      const matchingToolResponse = options.contentBlocks.find(
+        (block): block is ToolResponseContent =>
+          block.type === "toolResponse" &&
+          block.id === mcpApp.payload.toolCallId,
+      );
+
+      return (
+        <McpAppView
+          key={`mcp-app-${index}`}
+          payload={mcpApp.payload}
+          toolInput={matchingToolInput?.arguments}
+          toolResponse={matchingToolResponse}
+          onSendMessage={options.onSendMcpAppMessage}
+          onAutoScrollRequest={options.onMcpAppAutoScroll}
+        />
+      );
+    }
+    case "thinking": {
+      const th = content as ThinkingContent;
+      return (
+        <Reasoning
+          key={`thinking-${index}`}
+          isStreaming={isStreamingMsg}
+          defaultOpen={false}
+        >
+          <ReasoningTrigger />
+          <ReasoningContent>{th.text}</ReasoningContent>
+        </Reasoning>
+      );
+    }
     case "reasoning": {
       const text = (content as ThinkingContent | ReasoningContentType).text;
       return (
@@ -313,6 +355,8 @@ export const MessageBubble = memo(function MessageBubble({
   isStreaming,
   onRetryMessage,
   onEditMessage,
+  onSendMcpAppMessage,
+  onMcpAppAutoScroll,
 }: MessageBubbleProps) {
   const { t } = useTranslation(["chat", "common"]);
   const { formatDate } = useLocaleFormatting();
@@ -336,6 +380,7 @@ export const MessageBubble = memo(function MessageBubble({
     .filter((c): c is TextContent => c.type === "text")
     .map((c) => c.text)
     .join("\n");
+  const hasMcpApp = content.some((block) => block.type === "mcpApp");
 
   if (role === "system") {
     return (
@@ -345,6 +390,7 @@ export const MessageBubble = memo(function MessageBubble({
             renderContentBlock(c, i, {
               defaultImageAlt: t("message.defaultImageAlt"),
               redactedThinking: t("message.redactedThinking"),
+              contentBlocks: content,
             }),
           )}
         </div>
@@ -393,7 +439,11 @@ export const MessageBubble = memo(function MessageBubble({
       <div
         className={cn(
           "group relative min-w-0 flex flex-col gap-1 pb-8",
-          isUser ? "max-w-[640px] items-end" : "w-full items-start",
+          isUser
+            ? "max-w-[640px] items-end"
+            : hasMcpApp
+              ? "w-full items-start"
+              : "max-w-[85%] items-start",
         )}
       >
         {showAssistantIdentity ? (
@@ -454,6 +504,9 @@ export const MessageBubble = memo(function MessageBubble({
                   {
                     defaultImageAlt: t("message.defaultImageAlt"),
                     redactedThinking: t("message.redactedThinking"),
+                    contentBlocks: content,
+                    onSendMcpAppMessage,
+                    onMcpAppAutoScroll,
                   },
                   isStreaming,
                   isUser,
